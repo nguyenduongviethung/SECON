@@ -263,8 +263,13 @@ class InputFeatures(object):
         self.nl_ids = nl_ids
         self.url = url
 
-def encode_text(text, tokenizer, max_length):
-    tokens = tokenizer.tokenize(text)[:max_length - 4]
+def encode_text(text, tokenizer, max_length, summary=None):
+    tokens = tokenizer.tokenize(text)
+
+    if summary:
+        tokens += [tokenizer.sep_token] + tokenizer.tokenize(summary)
+
+    tokens = tokens[:max_length - 4]
 
     tokens = [
         tokenizer.cls_token,
@@ -283,11 +288,17 @@ def encode_text(text, tokenizer, max_length):
 def convert_examples_to_features(js, tokenizer, args):
     # Original code
     code = js["code"]
+    summary = (
+        js.get("summary")
+        if getattr(args, "use_summary", False)
+        else None
+    )
 
     code_tokens, code_ids = encode_text(
         code,
         tokenizer,
         args.code_length,
+        summary=summary,
     )
 
     nl = js["docstring"]
@@ -868,6 +879,12 @@ def main():
         "--code_length",
         default=256,
         type=int,
+    )
+
+    parser.add_argument(
+        "--use_summary",
+        action="store_true",
+        help="Append code summaries to code inputs when available.",
     )
 
     parser.add_argument(
