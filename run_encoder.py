@@ -277,11 +277,21 @@ class InputFeatures(object):
         self.url = url
         self.repo = repo
 
-def encode_text(text, tokenizer, max_length, summary=None):
+def encode_text(
+    text,
+    tokenizer,
+    max_length,
+    summary=None,
+    called_functions=None,
+):
     tokens = tokenizer.tokenize(text)
 
     if summary:
         tokens += [tokenizer.sep_token] + tokenizer.tokenize(summary)
+
+    for function_code in called_functions or []:
+        if function_code.strip():
+            tokens += [tokenizer.sep_token] + tokenizer.tokenize(function_code)
 
     tokens = tokens[:max_length - 4]
 
@@ -307,12 +317,24 @@ def convert_examples_to_features(js, tokenizer, args):
         if getattr(args, "use_summary", False)
         else None
     )
+    called_functions = None
+    if getattr(args, "use_called_functions", False):
+        called_functions = js.get("called_functions", [])
+        if not isinstance(called_functions, list) or not all(
+            isinstance(function_code, str)
+            for function_code in called_functions
+        ):
+            raise ValueError(
+                "'called_functions' must be an array of strings when "
+                "--use_called_functions is enabled"
+            )
 
     code_tokens, code_ids = encode_text(
         code,
         tokenizer,
         args.code_length,
         summary=summary,
+        called_functions=called_functions,
     )
 
     nl = js["docstring"]
@@ -941,6 +963,13 @@ def main():
         "--use_summary",
         action="store_true",
         help="Append code summaries to code inputs when available.",
+    )
+    parser.add_argument(
+        "--use_called_functions",
+        action="store_true",
+        help=(
+            "Append called function definitions to code inputs when available."
+        ),
     )
     parser.add_argument(
         "--filter_by_repo",
