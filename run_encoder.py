@@ -85,7 +85,7 @@ def sim_matrix(a, b, eps=1e-8):
     return torch.mm(a_norm, b_norm.transpose(0, 1))
 
 
-def polyloss(view1, view2, margin):
+def polyloss(view1, view2, margin, negative_mask=None):
     """
     Keep the original SECON polynomial hard-negative loss.
     This is the LOSS function; it is unrelated to PolyEncoder/poly_codes.
@@ -96,7 +96,11 @@ def polyloss(view1, view2, margin):
     pos = sim.diag()
 
     eye = torch.eye(size, dtype=torch.bool, device=sim.device)
-    neg = sim.masked_fill(eye, -1e9)
+    if negative_mask is None:
+        negative_mask = ~eye
+    else:
+        negative_mask = negative_mask.to(device=sim.device, dtype=torch.bool) & ~eye
+    neg = sim.masked_fill(~negative_mask, -1e9)
 
     hard_mask = neg + margin > pos.unsqueeze(1)
     hard_neg = neg.masked_fill(~hard_mask, -1e9)
@@ -123,7 +127,7 @@ def polyloss(view1, view2, margin):
 
     return (pos_loss + neg_loss)
 
-def infonce_loss(view1, view2, temperature=0.05):
+def infonce_loss(view1, view2, temperature=0.05, repo_mask=None):
     """
     Symmetric InfoNCE loss.
 
@@ -132,6 +136,9 @@ def infonce_loss(view1, view2, temperature=0.05):
     are used as negatives.
     """
     sim = sim_matrix(view1, view2) / temperature
+    if repo_mask is not None:
+        repo_mask = repo_mask.to(device=sim.device, dtype=torch.bool)
+        sim = sim.masked_fill(~repo_mask, float("-inf"))
 
     labels = torch.arange(
         sim.size(0),
@@ -149,6 +156,7 @@ def adaptive_hard_loss(
     temperature=0.05,
     margin_scale=0.2,
     hard_k=2,
+    negative_mask=None,
 ):
     """
     Adaptive hard-negative ranking loss.
@@ -177,49 +185,53 @@ def adaptive_hard_loss(
         device=sim.device
     )
 
-    neg = sim.masked_fill(mask, -1e9)  # [B, B-1 effectively]
+    if negative_mask is None:
+        negative_mask = ~mask
+    else:
+        negative_mask = (
+            negative_mask.to(device=sim.device, dtype=torch.bool) & ~mask
+        )
+    neg = sim.masked_fill(~negative_mask, -1e9)
 
     # Adaptive margin:
     # difficult positive (low similarity) -> larger margin
     margin = margin_scale * (1.0 - pos)
 
     # Select top-k hardest negatives
-    k = min(hard_k, batch_size - 1)
-    hard_neg, _ = torch.topk(
-        neg,
-        k=k,
-        dim=1
-    )  # [B, k]
+    row_losses = []
+    for row_index in range(batch_size):
+        row_negatives = neg[row_index][negative_mask[row_index]]
+        if row_negatives.numel() == 0:
+            continue
 
-    # Give harder negatives larger weights
-    weights = F.softmax(
-        hard_neg / temperature,
-        dim=1
-    )
+        hard_neg = torch.topk(
+            row_negatives,
+            k=min(hard_k, row_negatives.numel()),
+        ).values
+        weights = F.softmax(hard_neg / temperature, dim=0)
+        ranking_loss = F.softplus(
+            (
+                hard_neg
+                - pos[row_index]
+                + margin[row_index]
+            ) / temperature
+        )
+        row_losses.append((weights * ranking_loss).sum())
 
-    # Ranking objective:
-    #
-    # hard_neg < pos - margin
-    #
-    # should produce small loss.
-    ranking_loss = F.softplus(
-        (
-            hard_neg
-            - pos.unsqueeze(1)
-            + margin.unsqueeze(1)
-        ) / temperature
-    )
-
-    # Weighted top-k hard negatives
-    loss = (weights * ranking_loss).sum(dim=1)
-
-    return loss.mean()
+    if not row_losses:
+        return view1.sum() * 0.0
+    return torch.stack(row_losses).mean()
 
 
-def loss_fn(view1, view2, args):
+def loss_fn(view1, view2, args, repo_mask=None):
     if args.loss_type == "poly":
-        loss1 = polyloss(view1, view2, 0.15)
-        loss2 = polyloss(view2, view1, 0.15)
+        loss1 = polyloss(view1, view2, 0.15, repo_mask)
+        loss2 = polyloss(
+            view2,
+            view1,
+            0.15,
+            repo_mask.T if repo_mask is not None else None,
+        )
         return (loss1.sum() + loss2.sum()) / view1.size(0)
 
     elif args.loss_type == "infonce":
@@ -227,6 +239,7 @@ def loss_fn(view1, view2, args):
             view1,
             view2,
             args.temperature,
+            repo_mask,
         )
     elif args.loss_type == "adaptive_hard":
         loss1 = adaptive_hard_loss(
@@ -235,6 +248,7 @@ def loss_fn(view1, view2, args):
             temperature=args.temperature,
             margin_scale=args.margin_scale,
             hard_k=args.hard_k,
+            negative_mask=repo_mask,
         )
         loss2 = adaptive_hard_loss(
             view2,
@@ -242,6 +256,7 @@ def loss_fn(view1, view2, args):
             temperature=args.temperature,
             margin_scale=args.margin_scale,
             hard_k=args.hard_k,
+            negative_mask=repo_mask.T if repo_mask is not None else None,
         )
         return (loss1 + loss2) / 2
 
@@ -256,12 +271,13 @@ def loss_fn(view1, view2, args):
 # ============================================================
 
 class InputFeatures(object):
-    def __init__(self, code_tokens, code_ids, nl_tokens, nl_ids, url):
+    def __init__(self, code_tokens, code_ids, nl_tokens, nl_ids, url, repo=None):
         self.code_tokens = code_tokens
         self.code_ids = code_ids
         self.nl_tokens = nl_tokens
         self.nl_ids = nl_ids
         self.url = url
+        self.repo = repo
 
 def encode_text(text, tokenizer, max_length, summary=None):
     tokens = tokenizer.tokenize(text)
@@ -315,12 +331,14 @@ def convert_examples_to_features(js, tokenizer, args):
         nl_tokens,
         nl_ids,
         js["url"] if "url" in js else js["retrieval_idx"],
+        js.get("repo"),
     )
 
 
 class TextDataset(Dataset):
     def __init__(self, tokenizer, args, file_path):
         self.examples = []
+        self.filter_by_repo = getattr(args, "filter_by_repo", False)
 
         data = []
 
@@ -339,6 +357,12 @@ class TextDataset(Dataset):
                 data = json.load(f)
 
         for js in data:
+            if self.filter_by_repo and not js.get("repo"):
+                raise ValueError(
+                    "Record in {} is missing a non-empty 'repo'".format(
+                        file_path
+                    )
+                )
             self.examples.append(
                 convert_examples_to_features(
                     js,
@@ -377,10 +401,11 @@ class TextDataset(Dataset):
 
     def __getitem__(self, i):
         example = self.examples[i]
-        return (
+        inputs = (
             torch.tensor(example.code_ids),
             torch.tensor(example.nl_ids),
         )
+        return inputs + (example.repo,) if self.filter_by_repo else inputs
 
 
 # ============================================================
@@ -461,6 +486,17 @@ def train(args, model, model2, tokenizer):
             # ------------------------------------------------
             code_inputs = batch[0].to(args.device)
             nl_inputs = batch[1].to(args.device)
+            repo_mask = None
+            if args.filter_by_repo:
+                repos = batch[2]
+                repo_mask = torch.tensor(
+                    [
+                        [query_repo == candidate_repo for candidate_repo in repos]
+                        for query_repo in repos
+                    ],
+                    dtype=torch.bool,
+                    device=args.device,
+                )
 
             code_vec = model(code_inputs)
             nl_vec = model(nl_inputs)
@@ -471,9 +507,9 @@ def train(args, model, model2, tokenizer):
             # Same SECON loss structure
             # ------------------------------------------------
             loss = (
-                loss_fn(code_vec, nl_vec, args)
-                + loss_fn(nl_vec, vec1, args)
-                + loss_fn(vec2, code_vec, args)
+                loss_fn(code_vec, nl_vec, args, repo_mask)
+                + loss_fn(nl_vec, vec1, args, repo_mask)
+                + loss_fn(vec2, code_vec, args, repo_mask)
             )
             if args.covariance_loss:
                 loss += covariance_loss(code_vec)
@@ -673,15 +709,33 @@ def evaluate(
 
     code_scores = np.matmul(nl_vecs, code_vecs.T)
     scores = code_scores
+    nl_urls = [example.url for example in query_dataset.examples]
+    code_urls = [example.url for example in code_dataset.examples]
+    repo_mask = None
+    if args.filter_by_repo:
+        nl_repos = [example.repo for example in query_dataset.examples]
+        code_repos = [example.repo for example in code_dataset.examples]
+        repo_mask = np.equal(
+            np.asarray(nl_repos, dtype=object)[:, None],
+            np.asarray(code_repos, dtype=object)[None, :],
+        )
+        missing_candidates = [
+            repo for repo, has_candidates in zip(nl_repos, repo_mask.any(axis=1))
+            if not has_candidates
+        ]
+        if missing_candidates:
+            raise ValueError(
+                "No code candidates found for query repos: {}".format(
+                    ", ".join(sorted(set(missing_candidates)))
+                )
+            )
+        scores = np.where(repo_mask, code_scores, -np.inf)
 
     sort_ids = np.argsort(
         scores,
         axis=-1,
         kind="quicksort",
     )[:, ::-1]
-
-    nl_urls = [example.url for example in query_dataset.examples]
-    code_urls = [example.url for example in code_dataset.examples]
 
     ranks = []
 
@@ -703,9 +757,13 @@ def evaluate(
 
     if export_path:
         rows = []
-        topk = min(args.topk, len(code_dataset))
-
-        for query_index, candidate_indices in enumerate(sort_ids[:, :topk]):
+        for query_index, candidate_indices in enumerate(sort_ids):
+            if args.filter_by_repo:
+                assert repo_mask is not None
+                candidate_indices = candidate_indices[
+                    repo_mask[query_index, candidate_indices]
+                ]
+            candidate_indices = candidate_indices[:args.topk]
             query_example = query_dataset.examples[query_index]
             query_text = tokenizer.convert_tokens_to_string(
                 [
@@ -885,6 +943,14 @@ def main():
         "--use_summary",
         action="store_true",
         help="Append code summaries to code inputs when available.",
+    )
+    parser.add_argument(
+        "--filter_by_repo",
+        action="store_true",
+        help=(
+            "Use only same-repository negatives during training and restrict "
+            "evaluation candidates to each query's repository."
+        ),
     )
 
     parser.add_argument(
