@@ -19,11 +19,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import reverse_cuthill_mckee
 from torch.optim import AdamW
 from torch.utils.data import DataLoader, Dataset, RandomSampler, SequentialSampler
-from transformers import RobertaModel, RobertaTokenizer, get_linear_schedule_with_warmup
+from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warmup
 
 
 logger = logging.getLogger(__name__)
@@ -629,7 +627,7 @@ def load_best_encoder(args, model):
         else model
     )
 
-    model_to_load.encoder = RobertaModel.from_pretrained(
+    model_to_load.encoder = AutoModel.from_pretrained(
         checkpoint_dir
     )
     model.to(args.device)
@@ -1081,15 +1079,15 @@ def main():
     # --------------------------------------------------------
     # Build online encoder and momentum encoder
     # --------------------------------------------------------
-    tokenizer = RobertaTokenizer.from_pretrained(
+    tokenizer = AutoTokenizer.from_pretrained(
         args.model_name_or_path
     )
 
-    encoder = RobertaModel.from_pretrained(
+    encoder = AutoModel.from_pretrained(
         args.model_name_or_path
     )
 
-    encoder2 = RobertaModel.from_pretrained(
+    encoder2 = AutoModel.from_pretrained(
         args.model_name_or_path
     )
 
