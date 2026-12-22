@@ -325,13 +325,11 @@ def main():
     parser.add_argument(
         "--output",
         type=Path,
-        default=(
-            REPOSITORY_ROOT
-            / "dataset"
-            / "ruby"
-            / "codebase_with_called_functions.jsonl"
+        default=None,
+        help=(
+            "Output JSONL; defaults to <input stem>_with_called_functions.jsonl "
+            "next to the input file."
         ),
-        help="Output JSONL; the input file is never overwritten.",
     )
     parser.add_argument(
         "--language-library",
@@ -350,6 +348,11 @@ def main():
         help="Maximum downloaded source file size (default: 10 MiB).",
     )
     args = parser.parse_args()
+
+    if args.output is None:
+        args.output = args.input.with_name(
+            "{}_with_called_functions.jsonl".format(args.input.stem)
+        )
 
     if args.input.resolve() == args.output.resolve():
         parser.error("--output must not overwrite --input")
