@@ -38,6 +38,20 @@ First identify its exact function name and signature, then summarize only its co
 {neighbors}
 """
 
+SUMMARY_PROMPT_CALLED_FUNCTIONS = """Write a concise summary (up to 80 words, plain text) describing this code snippet for semantic search.
+Explain what problem the code solves, what cases it handles, and which business domain or operations it typically relates to. Use called functions only as supporting context to clarify intent and domain meaning; do not list or summarize individual called functions. Do not use headings, special formatting characters, or assumptions beyond the code and called functions.
+
+<code>
+{code}
+</code>
+
+<called_functions>
+{called_functions}
+</called_functions>
+
+Summary:
+"""
+
 
 # ============================================================
 # Dataset
@@ -209,6 +223,19 @@ def build_neighbors_block(data, neighbor_indices):
         )
     return "\n\n".join(parts)
 
+
+def format_called_functions(called_functions):
+    if isinstance(called_functions, list):
+        return "\n\n".join(
+            function_code.strip()
+            for function_code in called_functions
+            if isinstance(function_code, str) and function_code.strip()
+        )
+    if isinstance(called_functions, str):
+        return called_functions.strip()
+    return ""
+
+
 def extract_summary(text, min_len=40):
     """Summary là paragraph viết liền (không có \\n bên trong).
     Leak/tag luôn ngắn (<25 ký tự). Duyệt từ dưới lên, gặp dòng
@@ -303,6 +330,9 @@ def worker(
                     code=js.get("code", ""),
                     n_neighbors=n_neighbors,
                     neighbors=neighbors_text,
+                    called_functions=format_called_functions(
+                        js.get("called_functions", [])
+                    ),
                 )
             )
 
@@ -533,10 +563,15 @@ if __name__ == "__main__":
         "--prompt",
         type=str,
         default=None,
-        help="Custom prompt. Mặc định là SUMMARY_PROMPT_NEIGHBORS khi "
-             "--encoder_path được set và --num_neighbors > 0, ngược lại "
-             "dùng SUMMARY_PROMPT. Prompt neighbor hỗ trợ placeholder "
-             "{language}, {code}, {n_neighbors}, {neighbors}.",
+        help="Custom prompt, overrides --prompt_type.",
+    )
+    parser.add_argument(
+        "--prompt_type",
+        type=str,
+        choices=("standard", "neighbors", "called_functions"),
+        default="standard",
+        help="Built-in prompt to use: standard, neighbors, or "
+             "called_functions.",
     )
     parser.add_argument("--batch_size", type=int, default=8)
     parser.add_argument("--max_input_tokens", type=int, default=1024)
@@ -556,14 +591,19 @@ if __name__ == "__main__":
     gpu_ids = list(range(n_gpu))
     logger.info(f"Detected {n_gpu} GPU(s): {gpu_ids}")
 
-    use_neighbors = (
-        args.encoder_path is not None and args.num_neighbors > 0
-    )
+    if args.prompt_type == "neighbors" and args.encoder_path is None:
+        parser.error(
+            "--prompt_type neighbors requires --encoder_path"
+        )
+
+    use_neighbors = args.prompt_type == "neighbors"
 
     if args.prompt is not None:
         prompt = args.prompt
-    elif use_neighbors:
+    elif args.prompt_type == "neighbors":
         prompt = SUMMARY_PROMPT_NEIGHBORS
+    elif args.prompt_type == "called_functions":
+        prompt = SUMMARY_PROMPT_CALLED_FUNCTIONS
     else:
         prompt = SUMMARY_PROMPT
 
