@@ -534,13 +534,27 @@ def train(args, dual_model, cross_model, nl_tokenizer, code_tokenizer,
         num_warmup_steps=0,
         num_training_steps=total_steps,
     )
+
+    logger.info("***** Running training *****")
+    logger.info("  Num examples = %d", len(train_data))
+    logger.info("  Num Epochs = %d", args.num_train_epochs)
+    logger.info("  Total train batch size = %d", args.train_batch_size)
+    logger.info(
+        "  Total optimization steps = %d",
+        total_steps,
+    )
+
+    cross_model.zero_grad()
+    tr_num, tr_loss = 0, 0
     best_mrr = float("-inf")
 
     for epoch in range(args.num_train_epochs):
         cross_model.train()
-        total_loss = 0.0
-        total_groups = 0
-        for inputs, group_sizes, positive_indices in train_loader:
+        for step, (
+            inputs,
+            group_sizes,
+            positive_indices,
+        ) in enumerate(train_loader):
             optimizer.zero_grad()
             batch_loss = 0.0
             for (
@@ -575,15 +589,21 @@ def train(args, dual_model, cross_model, nl_tokenizer, code_tokenizer,
             )
             optimizer.step()
             scheduler.step()
-            total_loss += batch_loss
-            total_groups += len(group_sizes)
 
-        logger.info(
-            "Epoch %d/%d loss=%.5f",
-            epoch + 1,
-            args.num_train_epochs,
-            total_loss / max(1, total_groups),
-        )
+            tr_loss += batch_loss / max(1, len(group_sizes))
+            tr_num += 1
+
+            if (step + 1) % 100 == 0:
+                logger.info(
+                    "epoch {} step {} loss {}".format(
+                        epoch,
+                        step + 1,
+                        round(tr_loss / tr_num, 5),
+                    )
+                )
+                tr_loss = 0
+                tr_num = 0
+
         results = evaluate(
             args,
             dual_model,
