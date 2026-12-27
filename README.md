@@ -65,6 +65,9 @@ score (`dual_encoder_topk_rank`, `query_code_score`), the final rank, an
 `is_reranked` flag, and the cross-encoder score for candidates that were
 reranked. `--topk` controls how many final-ranked candidates are written.
 
+When multiple CUDA GPUs are available, both the frozen retrieval encoders and
+the cross-encoder use `DataParallel`.
+
 # Reference
 If you find our source useful, please consider citing our work.
 

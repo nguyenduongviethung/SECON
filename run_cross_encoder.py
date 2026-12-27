@@ -390,25 +390,34 @@ def checkpoint_dir(args):
     return os.path.join(args.output_dir, "checkpoint-best-mrr")
 
 
+def unwrap_model(model):
+    return model.module if hasattr(model, "module") else model
+
+
 def save_checkpoint(args, model, tokenizer):
     path = checkpoint_dir(args)
     os.makedirs(path, exist_ok=True)
-    model.encoder.save_pretrained(os.path.join(path, "encoder"))
+    model_to_save = unwrap_model(model)
+    model_to_save.encoder.save_pretrained(os.path.join(path, "encoder"))
     tokenizer.save_pretrained(os.path.join(path, "tokenizer"))
-    torch.save(model.classifier.state_dict(), os.path.join(path, "linear.pt"))
+    torch.save(
+        model_to_save.classifier.state_dict(),
+        os.path.join(path, "linear.pt"),
+    )
     logger.info("Saved best cross-encoder checkpoint to %s", path)
 
 
 def load_checkpoint(args, model):
     path = checkpoint_dir(args)
-    model.encoder = AutoModel.from_pretrained(
+    model_to_load = unwrap_model(model)
+    model_to_load.encoder = AutoModel.from_pretrained(
         os.path.join(path, "encoder")
     ).to(args.device)
     state = torch.load(
         os.path.join(path, "linear.pt"),
         map_location=args.device,
     )
-    model.classifier.load_state_dict(state)
+    model_to_load.classifier.load_state_dict(state)
     logger.info("Loaded cross-encoder checkpoint from %s", path)
 
 
@@ -592,6 +601,8 @@ def main():
     )
     dual.set_seed(args.seed)
     args.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    args.n_gpu = torch.cuda.device_count()
+    logger.info("device: %s, n_gpu: %s", args.device, args.n_gpu)
     args.frozen_layers = []
 
     nl_tokenizer = AutoTokenizer.from_pretrained(
@@ -615,6 +626,10 @@ def main():
     cross_model = CrossEncoder(
         AutoModel.from_pretrained(args.cross_encoder_name_or_path)
     ).to(args.device)
+
+    if args.n_gpu > 1:
+        dual_model = torch.nn.DataParallel(dual_model)
+        cross_model = torch.nn.DataParallel(cross_model)
 
     if args.do_train:
         train(
