@@ -52,6 +52,11 @@ then rerank the top five only for queries whose top-1/top-2 score gap is below
 the configured threshold. The best reranker is selected by validation MRR and
 saved under `checkpoint-best-mrr`.
 
+Training supports `--loss_type infonce` (default) and
+`--loss_type adaptive_hard`. Both compare the positive code score with the
+other candidate scores for each query. `--temperature`, `--margin_scale`, and
+`--hard_k` configure the corresponding loss as in `run_dual_encoder.py`.
+
 # Reference
 If you find our source useful, please consider citing our work.
 

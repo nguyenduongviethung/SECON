@@ -52,16 +52,72 @@ class CrossEncoder(nn.Module):
 
 
 def collate_pairs(batch, tokenizer, max_length):
-    queries, codes, labels = zip(*batch)
+    pair_queries = []
+    pair_codes = []
+    group_sizes = []
+    positive_indices = []
+    for query, codes, positive_index in batch:
+        pair_queries.extend([query] * len(codes))
+        pair_codes.extend(codes)
+        group_sizes.append(len(codes))
+        positive_indices.append(positive_index)
+
     encoded = tokenizer(
-        list(queries),
-        list(codes),
+        pair_queries,
+        pair_codes,
         padding=True,
         truncation="longest_first",
         max_length=max_length,
         return_tensors="pt",
     )
-    return encoded, torch.tensor(labels, dtype=torch.float32)
+    return (
+        encoded,
+        group_sizes,
+        torch.tensor(positive_indices, dtype=torch.long),
+    )
+
+
+def cross_encoder_loss(logits, group_sizes, positive_indices, args):
+    group_logits = torch.split(logits, group_sizes)
+    losses = []
+
+    for scores, positive_index in zip(group_logits, positive_indices):
+        positive_index = int(positive_index.item())
+        if args.loss_type == "infonce":
+            losses.append(
+                F.cross_entropy(
+                    (scores / args.temperature).unsqueeze(0),
+                    torch.tensor([positive_index], device=scores.device),
+                )
+            )
+            continue
+        if args.loss_type != "adaptive_hard":
+            raise ValueError("Unknown loss_type: {}".format(args.loss_type))
+
+        positive_score = scores[positive_index]
+        negative_scores = torch.cat(
+            (scores[:positive_index], scores[positive_index + 1:])
+        )
+        if negative_scores.numel() == 0:
+            losses.append(scores.sum() * 0.0)
+            continue
+
+        hard_negatives = torch.topk(
+            negative_scores,
+            k=min(args.hard_k, negative_scores.numel()),
+        ).values
+        weights = F.softmax(hard_negatives / args.temperature, dim=0)
+        margin = args.margin_scale * (1.0 - torch.sigmoid(positive_score))
+        ranking_loss = F.softplus(
+            (
+                hard_negatives
+                - positive_score
+                + margin
+            ) / args.temperature
+        )
+        losses.append((weights * ranking_loss).sum())
+
+    return torch.stack(losses).mean()
 
 
 def mine_training_pairs(args, dual_model, nl_tokenizer, code_tokenizer):
@@ -93,7 +149,15 @@ def mine_training_pairs(args, dual_model, nl_tokenizer, code_tokenizer):
             continue
 
         candidates = [int(code_index) for code_index in top_ids[:RERANK_CANDIDATES]]
-        if not any(code_urls[index] == query.url for index in candidates):
+        positive_index = next(
+            (
+                candidate_position
+                for candidate_position, code_index in enumerate(candidates)
+                if code_urls[code_index] == query.url
+            ),
+            None,
+        )
+        if positive_index is None:
             positive_index = next(
                 (
                     index for index, code_url in enumerate(code_urls)
@@ -107,16 +171,19 @@ def mine_training_pairs(args, dual_model, nl_tokenizer, code_tokenizer):
                     "{}".format(query.url)
                 )
             candidates.append(positive_index)
+            positive_index = len(candidates) - 1
 
         selected_queries += 1
-        for code_index in candidates:
-            examples.append(
-                (
-                    query.nl,
-                    code_data.examples[code_index].code,
-                    float(code_urls[code_index] == query.url),
-                )
+        examples.append(
+            (
+                query.nl,
+                [
+                    code_data.examples[code_index].code
+                    for code_index in candidates
+                ],
+                positive_index,
             )
+        )
 
     if not examples:
         raise ValueError(
@@ -126,7 +193,7 @@ def mine_training_pairs(args, dual_model, nl_tokenizer, code_tokenizer):
         )
     logger.info(
         "Mined %d query-code pairs from %d uncertain incorrect queries",
-        len(examples),
+        sum(len(codes) for _, codes, _ in examples),
         selected_queries,
     )
     return PairDataset(examples)
@@ -288,11 +355,15 @@ def train(args, dual_model, cross_model, nl_tokenizer, code_tokenizer,
     for epoch in range(args.num_train_epochs):
         cross_model.train()
         total_loss = 0.0
-        for inputs, labels in train_loader:
+        for inputs, group_sizes, positive_indices in train_loader:
             inputs = {key: value.to(args.device) for key, value in inputs.items()}
-            labels = labels.to(args.device)
             logits = cross_model(inputs)
-            loss = F.binary_cross_entropy_with_logits(logits, labels)
+            loss = cross_encoder_loss(
+                logits,
+                group_sizes,
+                positive_indices,
+                args,
+            )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(
                 cross_model.parameters(),
@@ -357,6 +428,15 @@ def build_parser():
         default=0.05,
         help="Rerank when the dual-encoder top-1/top-2 score gap is below this.",
     )
+    parser.add_argument(
+        "--loss_type",
+        choices=["infonce", "adaptive_hard"],
+        default="infonce",
+        help="Cross-encoder ranking loss.",
+    )
+    parser.add_argument("--temperature", type=float, default=0.05)
+    parser.add_argument("--margin_scale", type=float, default=0.2)
+    parser.add_argument("--hard_k", type=int, default=2)
     parser.add_argument("--train_batch_size", type=int, default=8)
     parser.add_argument("--eval_batch_size", type=int, default=16)
     parser.add_argument("--num_train_epochs", type=int, default=1)
@@ -393,6 +473,10 @@ def main():
         parser.error("Sequence lengths must be greater than zero")
     if args.margin_threshold < 0:
         parser.error("--margin_threshold cannot be negative")
+    if args.temperature <= 0:
+        parser.error("--temperature must be greater than zero")
+    if args.hard_k <= 0:
+        parser.error("--hard_k must be greater than zero")
 
     logging.basicConfig(
         format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
