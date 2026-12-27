@@ -2,6 +2,7 @@
 """Train a cross-encoder reranker on uncertain dual-encoder retrievals."""
 
 import argparse
+import csv
 import logging
 import os
 
@@ -222,8 +223,15 @@ def score_pairs(model, tokenizer, pairs, batch_size, max_length, device):
 
 
 def evaluate(args, dual_model, cross_model, nl_tokenizer, code_tokenizer,
-             cross_tokenizer, file_name):
-    query_data, code_data, _, scores, sorted_ids, _ = dual.retrieve_candidates(
+             cross_tokenizer, file_name, export_path=None):
+    (
+        query_data,
+        code_data,
+        code_scores,
+        scores,
+        sorted_ids,
+        repo_mask,
+    ) = dual.retrieve_candidates(
         args,
         dual_model,
         nl_tokenizer,
@@ -236,6 +244,7 @@ def evaluate(args, dual_model, cross_model, nl_tokenizer, code_tokenizer,
     candidate_lists = []
     uncertain = []
     cross_pairs = []
+    cross_scores_by_query = {}
 
     for query_index, ranked_ids in enumerate(sorted_ids):
         candidates = [int(index) for index in ranked_ids]
@@ -272,10 +281,20 @@ def evaluate(args, dual_model, cross_model, nl_tokenizer, code_tokenizer,
                 reverse=True,
             )
         ]
+        cross_scores_by_query[query_index] = dict(
+            zip(top_candidates, candidate_scores)
+        )
         candidate_lists[query_index] = (
             reranked + candidate_lists[query_index][len(top_candidates):]
         )
 
+    original_ranks = [
+        {
+            int(code_index): rank
+            for rank, code_index in enumerate(ranked_ids, start=1)
+        }
+        for ranked_ids in sorted_ids
+    ]
     reciprocal_ranks = []
     for query_index, query in enumerate(query_data.examples):
         rank = next(
@@ -288,6 +307,78 @@ def evaluate(args, dual_model, cross_model, nl_tokenizer, code_tokenizer,
             None,
         )
         reciprocal_ranks.append(1.0 / rank if rank is not None else 0.0)
+
+    if export_path:
+        rows = []
+        reranked_queries = {query_index for query_index, _ in uncertain}
+        for query_index, candidate_indices in enumerate(candidate_lists):
+            if args.filter_by_repo:
+                assert repo_mask is not None
+                candidate_indices = [
+                    code_index
+                    for code_index in candidate_indices
+                    if repo_mask[query_index, code_index]
+                ]
+
+            query = query_data.examples[query_index]
+            for final_rank, code_index in enumerate(
+                candidate_indices[:args.topk],
+                start=1,
+            ):
+                code = code_data.examples[code_index]
+                rows.append(
+                    {
+                        "query_index": query_index,
+                        "query_url": query.url,
+                        "query": query.nl,
+                        "codebase_index": code_index,
+                        "code_url": code.url,
+                        "code": code.code,
+                        "dual_encoder_topk_rank": original_ranks[
+                            query_index
+                        ][code_index],
+                        "final_rank": final_rank,
+                        "query_code_score": float(
+                            code_scores[query_index, code_index]
+                        ),
+                        "total_score": float(scores[query_index, code_index]),
+                        "is_positive": int(code.url == query.url),
+                        "is_reranked": int(query_index in reranked_queries),
+                        "cross_encoder_score": cross_scores_by_query.get(
+                            query_index, {}
+                        ).get(code_index, ""),
+                    }
+                )
+
+        os.makedirs(
+            os.path.dirname(os.path.abspath(export_path)),
+            exist_ok=True,
+        )
+        fields = [
+            "query_index",
+            "query_url",
+            "query",
+            "codebase_index",
+            "code_url",
+            "code",
+            "dual_encoder_topk_rank",
+            "final_rank",
+            "query_code_score",
+            "total_score",
+            "is_positive",
+            "is_reranked",
+            "cross_encoder_score",
+        ]
+        with open(
+            export_path,
+            "w",
+            encoding="utf-8-sig",
+            newline="",
+        ) as file:
+            writer = csv.DictWriter(file, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+        logger.info("Exported %d query-code rows to %s", len(rows), export_path)
 
     return {
         "eval_mrr": float(np.mean(reciprocal_ranks)),
@@ -405,6 +496,20 @@ def build_parser():
     parser.add_argument("--codebase_file", required=True)
     parser.add_argument("--output_dir", required=True)
     parser.add_argument(
+        "--eval_results_file",
+        help="CSV path for validation reranking results.",
+    )
+    parser.add_argument(
+        "--test_results_file",
+        help="CSV path for test reranking results.",
+    )
+    parser.add_argument(
+        "--topk",
+        type=int,
+        default=100,
+        help="Number of final-ranked code candidates to include in the CSV.",
+    )
+    parser.add_argument(
         "--nl_encoder_name_or_path",
         required=True,
         help="Pretrained NL retrieval encoder.",
@@ -477,6 +582,8 @@ def main():
         parser.error("--temperature must be greater than zero")
     if args.hard_k <= 0:
         parser.error("--hard_k must be greater than zero")
+    if args.topk <= 0:
+        parser.error("--topk must be greater than zero")
 
     logging.basicConfig(
         format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
@@ -531,6 +638,10 @@ def main():
             code_tokenizer,
             cross_tokenizer,
             args.eval_data_file,
+            export_path=args.eval_results_file or os.path.join(
+                args.output_dir,
+                "cross_encoder_eval_results.csv",
+            ),
         )
         logger.info("Validation results: %s", results)
 
@@ -543,6 +654,10 @@ def main():
             code_tokenizer,
             cross_tokenizer,
             args.test_data_file,
+            export_path=args.test_results_file or os.path.join(
+                args.output_dir,
+                "cross_encoder_test_results.csv",
+            ),
         )
         logger.info("Test results: %s", results)
 

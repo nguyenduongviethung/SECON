@@ -57,6 +57,14 @@ Training supports `--loss_type infonce` (default) and
 other candidate scores for each query. `--temperature`, `--margin_scale`, and
 `--hard_k` configure the corresponding loss as in `run_dual_encoder.py`.
 
+Validation and test also export ranked CSVs to
+`cross_encoder_eval_results.csv` and `cross_encoder_test_results.csv` under
+`--output_dir` by default; override them with `--eval_results_file` and
+`--test_results_file`. The CSV includes the original dual-encoder rank and
+score (`dual_encoder_topk_rank`, `query_code_score`), the final rank, an
+`is_reranked` flag, and the cross-encoder score for candidates that were
+reranked. `--topk` controls how many final-ranked candidates are written.
+
 # Reference
 If you find our source useful, please consider citing our work.
 
