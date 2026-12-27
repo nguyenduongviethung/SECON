@@ -1,0 +1,467 @@
+# coding=utf-8
+"""Train a cross-encoder reranker on uncertain dual-encoder retrievals."""
+
+import argparse
+import logging
+import os
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset
+from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warmup
+
+import run_dual_encoder as dual
+
+
+logger = logging.getLogger(__name__)
+RERANK_CANDIDATES = 5
+
+
+class PairDataset(Dataset):
+    def __init__(self, examples):
+        self.examples = examples
+
+    def __len__(self):
+        return len(self.examples)
+
+    def __getitem__(self, index):
+        return self.examples[index]
+
+
+class CrossEncoder(nn.Module):
+    def __init__(self, encoder):
+        super().__init__()
+        self.encoder = encoder
+        hidden_size = getattr(encoder.config, "hidden_size", None)
+        if hidden_size is None:
+            hidden_size = getattr(encoder.config, "d_model", None)
+        if hidden_size is None:
+            raise ValueError(
+                "Cross-encoder config must define hidden_size or d_model"
+            )
+        self.classifier = nn.Linear(hidden_size, 1)
+
+    def forward(self, inputs):
+        outputs = self.encoder(**inputs)
+        hidden = outputs[0]
+        mask = inputs["attention_mask"].unsqueeze(-1).to(hidden.dtype)
+        pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1.0)
+        return self.classifier(pooled).squeeze(-1)
+
+
+def collate_pairs(batch, tokenizer, max_length):
+    queries, codes, labels = zip(*batch)
+    encoded = tokenizer(
+        list(queries),
+        list(codes),
+        padding=True,
+        truncation="longest_first",
+        max_length=max_length,
+        return_tensors="pt",
+    )
+    return encoded, torch.tensor(labels, dtype=torch.float32)
+
+
+def mine_training_pairs(args, dual_model, nl_tokenizer, code_tokenizer):
+    query_data, code_data, _, scores, sorted_ids, _ = dual.retrieve_candidates(
+        args,
+        dual_model,
+        nl_tokenizer,
+        args.train_data_file,
+        export_code_tokenizer=code_tokenizer,
+        code_file_name=args.codebase_file,
+        use_called_functions_codebase=args.use_called_functions_train,
+        store_text=True,
+    )
+    code_urls = [example.url for example in code_data.examples]
+    examples = []
+    selected_queries = 0
+
+    for query_index, query in enumerate(query_data.examples):
+        if len(sorted_ids[query_index]) < 2:
+            continue
+        top_ids = sorted_ids[query_index]
+        margin = (
+            scores[query_index, top_ids[0]]
+            - scores[query_index, top_ids[1]]
+        )
+        if margin >= args.margin_threshold:
+            continue
+        if code_urls[top_ids[0]] == query.url:
+            continue
+
+        candidates = [int(code_index) for code_index in top_ids[:RERANK_CANDIDATES]]
+        if not any(code_urls[index] == query.url for index in candidates):
+            positive_index = next(
+                (
+                    index for index, code_url in enumerate(code_urls)
+                    if code_url == query.url
+                ),
+                None,
+            )
+            if positive_index is None:
+                raise ValueError(
+                    "No matching positive code was found for training query "
+                    "{}".format(query.url)
+                )
+            candidates.append(positive_index)
+
+        selected_queries += 1
+        for code_index in candidates:
+            examples.append(
+                (
+                    query.nl,
+                    code_data.examples[code_index].code,
+                    float(code_urls[code_index] == query.url),
+                )
+            )
+
+    if not examples:
+        raise ValueError(
+            "No uncertain training queries with an incorrect top-1 result "
+            "were found. Check the retrieval models, codebase, and "
+            "--margin_threshold."
+        )
+    logger.info(
+        "Mined %d query-code pairs from %d uncertain incorrect queries",
+        len(examples),
+        selected_queries,
+    )
+    return PairDataset(examples)
+
+
+def score_pairs(model, tokenizer, pairs, batch_size, max_length, device):
+    scores = []
+    model.eval()
+    with torch.no_grad():
+        for start in range(0, len(pairs), batch_size):
+            batch = pairs[start:start + batch_size]
+            encoded = tokenizer(
+                [query for query, _ in batch],
+                [code for _, code in batch],
+                padding=True,
+                truncation="longest_first",
+                max_length=max_length,
+                return_tensors="pt",
+            )
+            encoded = {
+                key: value.to(device)
+                for key, value in encoded.items()
+            }
+            scores.extend(model(encoded).cpu().tolist())
+    return scores
+
+
+def evaluate(args, dual_model, cross_model, nl_tokenizer, code_tokenizer,
+             cross_tokenizer, file_name):
+    query_data, code_data, _, scores, sorted_ids, _ = dual.retrieve_candidates(
+        args,
+        dual_model,
+        nl_tokenizer,
+        file_name,
+        export_code_tokenizer=code_tokenizer,
+        code_file_name=args.codebase_file,
+        store_text=True,
+    )
+    code_urls = [example.url for example in code_data.examples]
+    candidate_lists = []
+    uncertain = []
+    cross_pairs = []
+
+    for query_index, ranked_ids in enumerate(sorted_ids):
+        candidates = [int(index) for index in ranked_ids]
+        candidate_lists.append(candidates)
+        if len(ranked_ids) < 2:
+            continue
+        margin = scores[query_index, ranked_ids[0]] - scores[query_index, ranked_ids[1]]
+        if margin < args.margin_threshold:
+            top_candidates = candidates[:RERANK_CANDIDATES]
+            uncertain.append((query_index, top_candidates))
+            query_text = query_data.examples[query_index].nl
+            cross_pairs.extend(
+                (query_text, code_data.examples[code_index].code)
+                for code_index in top_candidates
+            )
+
+    rerank_scores = score_pairs(
+        cross_model,
+        cross_tokenizer,
+        cross_pairs,
+        args.eval_batch_size,
+        args.cross_max_length,
+        args.device,
+    )
+    cursor = 0
+    for query_index, top_candidates in uncertain:
+        candidate_scores = rerank_scores[cursor:cursor + len(top_candidates)]
+        cursor += len(top_candidates)
+        reranked = [
+            code_index
+            for _, code_index in sorted(
+                zip(candidate_scores, top_candidates),
+                key=lambda scored: scored[0],
+                reverse=True,
+            )
+        ]
+        candidate_lists[query_index] = (
+            reranked + candidate_lists[query_index][len(top_candidates):]
+        )
+
+    reciprocal_ranks = []
+    for query_index, query in enumerate(query_data.examples):
+        rank = next(
+            (
+                rank for rank, code_index in enumerate(
+                    candidate_lists[query_index], start=1
+                )
+                if code_urls[code_index] == query.url
+            ),
+            None,
+        )
+        reciprocal_ranks.append(1.0 / rank if rank is not None else 0.0)
+
+    return {
+        "eval_mrr": float(np.mean(reciprocal_ranks)),
+        "reranked_queries": len(uncertain),
+    }
+
+
+def checkpoint_dir(args):
+    return os.path.join(args.output_dir, "checkpoint-best-mrr")
+
+
+def save_checkpoint(args, model, tokenizer):
+    path = checkpoint_dir(args)
+    os.makedirs(path, exist_ok=True)
+    model.encoder.save_pretrained(os.path.join(path, "encoder"))
+    tokenizer.save_pretrained(os.path.join(path, "tokenizer"))
+    torch.save(model.classifier.state_dict(), os.path.join(path, "linear.pt"))
+    logger.info("Saved best cross-encoder checkpoint to %s", path)
+
+
+def load_checkpoint(args, model):
+    path = checkpoint_dir(args)
+    model.encoder = AutoModel.from_pretrained(
+        os.path.join(path, "encoder")
+    ).to(args.device)
+    state = torch.load(
+        os.path.join(path, "linear.pt"),
+        map_location=args.device,
+    )
+    model.classifier.load_state_dict(state)
+    logger.info("Loaded cross-encoder checkpoint from %s", path)
+
+
+def train(args, dual_model, cross_model, nl_tokenizer, code_tokenizer,
+          cross_tokenizer):
+    train_data = mine_training_pairs(
+        args,
+        dual_model,
+        nl_tokenizer,
+        code_tokenizer,
+    )
+    train_loader = DataLoader(
+        train_data,
+        batch_size=args.train_batch_size,
+        shuffle=True,
+        collate_fn=lambda batch: collate_pairs(
+            batch,
+            cross_tokenizer,
+            args.cross_max_length,
+        ),
+    )
+    optimizer = torch.optim.AdamW(
+        cross_model.parameters(),
+        lr=args.learning_rate,
+        eps=1e-8,
+    )
+    total_steps = len(train_loader) * args.num_train_epochs
+    scheduler = get_linear_schedule_with_warmup(
+        optimizer,
+        num_warmup_steps=0,
+        num_training_steps=total_steps,
+    )
+    best_mrr = float("-inf")
+
+    for epoch in range(args.num_train_epochs):
+        cross_model.train()
+        total_loss = 0.0
+        for inputs, labels in train_loader:
+            inputs = {key: value.to(args.device) for key, value in inputs.items()}
+            labels = labels.to(args.device)
+            logits = cross_model(inputs)
+            loss = F.binary_cross_entropy_with_logits(logits, labels)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(
+                cross_model.parameters(),
+                args.max_grad_norm,
+            )
+            optimizer.step()
+            scheduler.step()
+            optimizer.zero_grad()
+            total_loss += loss.item()
+
+        logger.info(
+            "Epoch %d/%d loss=%.5f",
+            epoch + 1,
+            args.num_train_epochs,
+            total_loss / max(1, len(train_loader)),
+        )
+        results = evaluate(
+            args,
+            dual_model,
+            cross_model,
+            nl_tokenizer,
+            code_tokenizer,
+            cross_tokenizer,
+            args.eval_data_file,
+        )
+        logger.info("Validation: %s", results)
+        if results["eval_mrr"] > best_mrr:
+            best_mrr = results["eval_mrr"]
+            save_checkpoint(args, cross_model, cross_tokenizer)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description="Train and evaluate a cross-encoder reranker."
+    )
+    parser.add_argument("--train_data_file")
+    parser.add_argument("--eval_data_file", help="Validation data file.")
+    parser.add_argument("--test_data_file")
+    parser.add_argument("--codebase_file", required=True)
+    parser.add_argument("--output_dir", required=True)
+    parser.add_argument(
+        "--nl_encoder_name_or_path",
+        required=True,
+        help="Pretrained NL retrieval encoder.",
+    )
+    parser.add_argument(
+        "--code_encoder_name_or_path",
+        required=True,
+        help="Pretrained code retrieval encoder.",
+    )
+    parser.add_argument(
+        "--cross_encoder_name_or_path",
+        required=True,
+        help="Pretrained cross-encoder to fine-tune.",
+    )
+    parser.add_argument("--nl_length", type=int, default=128)
+    parser.add_argument("--code_length", type=int, default=256)
+    parser.add_argument("--cross_max_length", type=int, default=512)
+    parser.add_argument(
+        "--margin_threshold",
+        type=float,
+        default=0.05,
+        help="Rerank when the dual-encoder top-1/top-2 score gap is below this.",
+    )
+    parser.add_argument("--train_batch_size", type=int, default=8)
+    parser.add_argument("--eval_batch_size", type=int, default=16)
+    parser.add_argument("--num_train_epochs", type=int, default=1)
+    parser.add_argument("--learning_rate", type=float, default=2e-5)
+    parser.add_argument("--max_grad_norm", type=float, default=1.0)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--use_summary", action="store_true")
+    parser.add_argument("--use_called_functions_train", action="store_true")
+    parser.add_argument("--use_called_functions_codebase", action="store_true")
+    parser.add_argument("--filter_by_repo", action="store_true")
+    parser.add_argument("--do_train", action="store_true")
+    parser.add_argument("--do_eval", action="store_true")
+    parser.add_argument("--do_test", action="store_true")
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+
+    if not (args.do_train or args.do_eval or args.do_test):
+        parser.error("Choose at least one of --do_train, --do_eval, or --do_test")
+    if args.do_train and (not args.train_data_file or not args.eval_data_file):
+        parser.error("--do_train requires --train_data_file and --eval_data_file")
+    if args.do_eval and not args.eval_data_file:
+        parser.error("--do_eval requires --eval_data_file")
+    if args.do_test and not args.test_data_file:
+        parser.error("--do_test requires --test_data_file")
+    if args.num_train_epochs <= 0:
+        parser.error("--num_train_epochs must be greater than zero")
+    if args.train_batch_size <= 0 or args.eval_batch_size <= 0:
+        parser.error("Batch sizes must be greater than zero")
+    if args.nl_length <= 0 or args.code_length <= 0 or args.cross_max_length <= 0:
+        parser.error("Sequence lengths must be greater than zero")
+    if args.margin_threshold < 0:
+        parser.error("--margin_threshold cannot be negative")
+
+    logging.basicConfig(
+        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+        datefmt="%m/%d/%Y %H:%M:%S",
+        level=logging.INFO,
+    )
+    dual.set_seed(args.seed)
+    args.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    args.frozen_layers = []
+
+    nl_tokenizer = AutoTokenizer.from_pretrained(
+        args.nl_encoder_name_or_path
+    )
+    code_tokenizer = AutoTokenizer.from_pretrained(
+        args.code_encoder_name_or_path
+    )
+    cross_tokenizer = AutoTokenizer.from_pretrained(
+        args.cross_encoder_name_or_path
+    )
+    dual_model = dual.DualEncoder(
+        AutoModel.from_pretrained(args.nl_encoder_name_or_path),
+        AutoModel.from_pretrained(args.code_encoder_name_or_path),
+        args,
+    ).to(args.device)
+    for parameter in dual_model.parameters():
+        parameter.requires_grad = False
+    dual_model.eval()
+
+    cross_model = CrossEncoder(
+        AutoModel.from_pretrained(args.cross_encoder_name_or_path)
+    ).to(args.device)
+
+    if args.do_train:
+        train(
+            args,
+            dual_model,
+            cross_model,
+            nl_tokenizer,
+            code_tokenizer,
+            cross_tokenizer,
+        )
+
+    if args.do_eval or args.do_test:
+        load_checkpoint(args, cross_model)
+
+    if args.do_eval:
+        results = evaluate(
+            args,
+            dual_model,
+            cross_model,
+            nl_tokenizer,
+            code_tokenizer,
+            cross_tokenizer,
+            args.eval_data_file,
+        )
+        logger.info("Validation results: %s", results)
+
+    if args.do_test:
+        results = evaluate(
+            args,
+            dual_model,
+            cross_model,
+            nl_tokenizer,
+            code_tokenizer,
+            cross_tokenizer,
+            args.test_data_file,
+        )
+        logger.info("Test results: %s", results)
+
+
+if __name__ == "__main__":
+    main()

@@ -211,13 +211,25 @@ def loss_fn(view1, view2, args, repo_mask=None):
 # ============================================================
 
 class InputFeatures(object):
-    def __init__(self, code_tokens, code_ids, nl_tokens, nl_ids, url, repo=None):
+    def __init__(
+        self,
+        code_tokens,
+        code_ids,
+        nl_tokens,
+        nl_ids,
+        url,
+        repo=None,
+        code=None,
+        nl=None,
+    ):
         self.code_tokens = code_tokens
         self.code_ids = code_ids
         self.nl_tokens = nl_tokens
         self.nl_ids = nl_ids
         self.url = url
         self.repo = repo
+        self.code = code
+        self.nl = nl
 
 def encode_text(
     text,
@@ -256,9 +268,13 @@ def convert_examples_to_features(
     tokenizer,
     args,
     use_called_functions=False,
+    code_tokenizer=None,
+    store_text=False,
 ):
     # Original code
     code = js["code"]
+    if code_tokenizer is None:
+        code_tokenizer = tokenizer
     summary = (
         js.get("summary")
         if getattr(args, "use_summary", False)
@@ -278,7 +294,7 @@ def convert_examples_to_features(
 
     code_tokens, code_ids = encode_text(
         code,
-        tokenizer,
+        code_tokenizer,
         args.code_length,
         summary=summary,
         called_functions=called_functions,
@@ -299,6 +315,8 @@ def convert_examples_to_features(
         nl_ids,
         js["url"] if "url" in js else js["retrieval_idx"],
         js.get("repo"),
+        code if store_text else None,
+        nl if store_text else None,
     )
 
 
@@ -309,6 +327,8 @@ class TextDataset(Dataset):
         args,
         file_path,
         use_called_functions=False,
+        code_tokenizer=None,
+        store_text=False,
     ):
         self.examples = []
         self.filter_by_repo = getattr(args, "filter_by_repo", False)
@@ -342,6 +362,8 @@ class TextDataset(Dataset):
                     tokenizer,
                     args,
                     use_called_functions=use_called_functions,
+                    code_tokenizer=code_tokenizer,
+                    store_text=store_text,
                 )
             )
 
@@ -585,32 +607,31 @@ def load_best_encoder(args, model):
     )
 
 
-def evaluate(
+def retrieve_candidates(
     args,
     model,
-    tokenizer,
+    nl_tokenizer,
     file_name,
-    export_path=None,
+    export_code_tokenizer=None,
     code_file_name=None,
     use_called_functions_codebase=None,
+    store_text=False,
 ):
     query_dataset = TextDataset(
-        tokenizer,
+        nl_tokenizer,
         args,
         file_name,
+        store_text=store_text,
     )
-
-    query_sampler = SequentialSampler(query_dataset)
-
     query_dataloader = DataLoader(
         query_dataset,
-        sampler=query_sampler,
+        sampler=SequentialSampler(query_dataset),
         batch_size=args.eval_batch_size,
         num_workers=4,
     )
 
     code_dataset = TextDataset(
-        tokenizer,
+        nl_tokenizer,
         args,
         code_file_name or args.codebase_file,
         use_called_functions=(
@@ -618,51 +639,46 @@ def evaluate(
             if use_called_functions_codebase is None
             else use_called_functions_codebase
         ),
+        code_tokenizer=export_code_tokenizer,
+        store_text=store_text,
     )
-
-    code_sampler = SequentialSampler(code_dataset)
-
     code_dataloader = DataLoader(
         code_dataset,
-        sampler=code_sampler,
+        sampler=SequentialSampler(code_dataset),
         batch_size=args.eval_batch_size,
         num_workers=4,
     )
 
-    logger.info("***** Running evaluation *****")
+    logger.info("***** Running dual-encoder retrieval *****")
     logger.info("  Num queries = %d", len(query_dataset))
     logger.info("  Num codes = %d", len(code_dataset))
     logger.info("  Batch size = %d", args.eval_batch_size)
 
+    was_training = model.training
     model.eval()
-
     code_vecs = []
     nl_vecs = []
 
-    for batch in query_dataloader:
-        nl_inputs = batch[1].to(args.device)
+    with torch.no_grad():
+        for batch in query_dataloader:
+            nl_inputs = batch[1].to(args.device)
+            nl_vecs.append(model(nl_inputs, "nl").cpu().numpy())
 
-        with torch.no_grad():
-            nl_vec = model(nl_inputs, "nl")
-            nl_vecs.append(nl_vec.cpu().numpy())
+        for batch in code_dataloader:
+            code_inputs = batch[0].to(args.device)
+            code_vecs.append(model(code_inputs, "code").cpu().numpy())
 
-    for batch in code_dataloader:
-        code_inputs = batch[0].to(args.device)
+    if not nl_vecs or not code_vecs:
+        model.train(was_training)
+        raise ValueError("Retrieval requires non-empty query and code datasets")
 
-        with torch.no_grad():
-            code_vec = model(code_inputs, "code")
-            code_vecs.append(code_vec.cpu().numpy())
-
-    model.train()
-
-    code_vecs = np.concatenate(code_vecs, 0)
-    nl_vecs = np.concatenate(nl_vecs, 0)
-
-    code_scores = np.matmul(nl_vecs, code_vecs.T)
+    code_scores = np.matmul(
+        np.concatenate(nl_vecs, 0),
+        np.concatenate(code_vecs, 0).T,
+    )
     scores = code_scores
-    nl_urls = [example.url for example in query_dataset.examples]
-    code_urls = [example.url for example in code_dataset.examples]
     repo_mask = None
+
     if args.filter_by_repo:
         nl_repos = [example.repo for example in query_dataset.examples]
         code_repos = [example.repo for example in code_dataset.examples]
@@ -687,6 +703,36 @@ def evaluate(
         axis=-1,
         kind="quicksort",
     )[:, ::-1]
+    model.train(was_training)
+    return query_dataset, code_dataset, code_scores, scores, sort_ids, repo_mask
+
+
+def evaluate(
+    args,
+    model,
+    tokenizer,
+    file_name,
+    export_path=None,
+    code_file_name=None,
+    use_called_functions_codebase=None,
+):
+    (
+        query_dataset,
+        code_dataset,
+        code_scores,
+        scores,
+        sort_ids,
+        repo_mask,
+    ) = retrieve_candidates(
+        args,
+        model,
+        tokenizer,
+        file_name,
+        code_file_name=code_file_name,
+        use_called_functions_codebase=use_called_functions_codebase,
+    )
+    nl_urls = [example.url for example in query_dataset.examples]
+    code_urls = [example.url for example in code_dataset.examples]
 
     ranks = []
 

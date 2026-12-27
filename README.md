@@ -25,6 +25,33 @@ python generate_summary.py --input input.jsonl --output summaries.jsonl --model_
 uses `called_functions` as supporting context for a concise semantic-search
 summary.
 
+## Cross-encoder reranking
+
+`run_cross_encoder.py` keeps the NL and code retrieval encoders frozen. It
+mines training examples where the dual-encoder top-1 result is incorrect and
+the top-1/top-2 score gap is below `--margin_threshold` (default `0.05`), then
+fine-tunes a cross-encoder on those query/code pairs. The five dual-encoder
+top candidates are used, with the matching code added when it is not already
+among those five.
+
+```powershell
+python run_cross_encoder.py `
+  --nl_encoder_name_or_path path\to\nl-encoder `
+  --code_encoder_name_or_path path\to\code-encoder `
+  --cross_encoder_name_or_path path\to\cross-encoder `
+  --train_data_file dataset\python\train.jsonl `
+  --eval_data_file dataset\python\valid.jsonl `
+  --test_data_file dataset\python\test.jsonl `
+  --codebase_file dataset\python\codebase.jsonl `
+  --output_dir output\python-cross `
+  --do_train --do_eval --do_test
+```
+
+Validation and test first retrieve candidates with the frozen dual encoders,
+then rerank the top five only for queries whose top-1/top-2 score gap is below
+the configured threshold. The best reranker is selected by validation MRR and
+saved under `checkpoint-best-mrr`.
+
 # Reference
 If you find our source useful, please consider citing our work.
 
