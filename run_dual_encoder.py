@@ -221,6 +221,8 @@ class InputFeatures(object):
         repo=None,
         code=None,
         nl=None,
+        summary=None,
+        called_functions=None,
     ):
         self.code_tokens = code_tokens
         self.code_ids = code_ids
@@ -230,6 +232,8 @@ class InputFeatures(object):
         self.repo = repo
         self.code = code
         self.nl = nl
+        self.summary = summary
+        self.called_functions = called_functions
 
 def encode_text(
     text,
@@ -317,6 +321,8 @@ def convert_examples_to_features(
         js.get("repo"),
         code if store_text else None,
         nl if store_text else None,
+        summary if store_text else None,
+        called_functions if store_text else None,
     )
 
 

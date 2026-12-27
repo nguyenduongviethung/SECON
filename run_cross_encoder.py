@@ -20,6 +20,30 @@ logger = logging.getLogger(__name__)
 RERANK_CANDIDATES = 5
 
 
+def build_cross_encoder_text(
+    cross_tokenizer,
+    query,
+    code,
+    summary=None,
+    called_functions=None,
+):
+    sep_token = cross_tokenizer.sep_token
+    if not sep_token:
+        raise ValueError(
+            "Cross encoder tokenizer must define a sep_token"
+        )
+
+    parts = [query, code]
+    if summary:
+        parts.append(summary)
+    for function_code in called_functions or []:
+        if function_code and function_code.strip():
+            parts.append(function_code)
+    return sep_token.join(
+        part.strip() for part in parts if part and part.strip()
+    )
+
+
 class PairDataset(Dataset):
     def __init__(self, examples):
         self.examples = examples
@@ -53,19 +77,16 @@ class CrossEncoder(nn.Module):
 
 
 def collate_pairs(batch, tokenizer, max_length):
-    pair_queries = []
-    pair_codes = []
+    pair_texts = []
     group_sizes = []
     positive_indices = []
     for query, codes, positive_index in batch:
-        pair_queries.extend([query] * len(codes))
-        pair_codes.extend(codes)
+        pair_texts.extend(codes)
         group_sizes.append(len(codes))
         positive_indices.append(positive_index)
 
     encoded = tokenizer(
-        pair_queries,
-        pair_codes,
+        pair_texts,
         padding=True,
         truncation="longest_first",
         max_length=max_length,
@@ -140,8 +161,14 @@ def grouped_pair_slices(group_sizes, max_pairs):
         pair_start = pair_end
 
 
-def mine_training_pairs(args, dual_model, nl_tokenizer, code_tokenizer):
-    query_data, code_data, _, scores, sorted_ids, _ = dual.retrieve_candidates(
+def mine_training_pairs(
+    args,
+    dual_model,
+    nl_tokenizer,
+    code_tokenizer,
+    cross_tokenizer,
+):
+    query_data, code_data, _, scores, sorted_ids, repo_mask = dual.retrieve_candidates(
         args,
         dual_model,
         nl_tokenizer,
@@ -159,16 +186,26 @@ def mine_training_pairs(args, dual_model, nl_tokenizer, code_tokenizer):
         if len(sorted_ids[query_index]) < 2:
             continue
         top_ids = sorted_ids[query_index]
+        candidates = [int(code_index) for code_index in top_ids]
+        if args.filter_by_repo:
+            assert repo_mask is not None
+            candidates = [
+                code_index
+                for code_index in candidates
+                if repo_mask[query_index, code_index]
+            ]
+        candidates = candidates[:RERANK_CANDIDATES]
+        if len(candidates) < 2:
+            continue
         margin = (
-            scores[query_index, top_ids[0]]
-            - scores[query_index, top_ids[1]]
+            scores[query_index, candidates[0]]
+            - scores[query_index, candidates[1]]
         )
         if margin >= args.margin_threshold:
             continue
-        if code_urls[top_ids[0]] == query.url:
+        if code_urls[candidates[0]] == query.url:
             continue
 
-        candidates = [int(code_index) for code_index in top_ids[:RERANK_CANDIDATES]]
         positive_index = next(
             (
                 candidate_position
@@ -182,6 +219,11 @@ def mine_training_pairs(args, dual_model, nl_tokenizer, code_tokenizer):
                 (
                     index for index, code_url in enumerate(code_urls)
                     if code_url == query.url
+                    and (
+                        not args.filter_by_repo
+                        or repo_mask is None
+                        or repo_mask[query_index, index]
+                    )
                 ),
                 None,
             )
@@ -198,7 +240,13 @@ def mine_training_pairs(args, dual_model, nl_tokenizer, code_tokenizer):
             (
                 query.nl,
                 [
-                    code_data.examples[code_index].code
+                    build_cross_encoder_text(
+                        cross_tokenizer,
+                        query.nl,
+                        code_data.examples[code_index].code,
+                        code_data.examples[code_index].summary,
+                        code_data.examples[code_index].called_functions,
+                    )
                     for code_index in candidates
                 ],
                 positive_index,
@@ -226,8 +274,7 @@ def score_pairs(model, tokenizer, pairs, batch_size, max_length, device):
         for start in range(0, len(pairs), batch_size):
             batch = pairs[start:start + batch_size]
             encoded = tokenizer(
-                [query for query, _ in batch],
-                [code for _, code in batch],
+                list(batch),
                 padding=True,
                 truncation="longest_first",
                 max_length=max_length,
@@ -257,6 +304,7 @@ def evaluate(args, dual_model, cross_model, nl_tokenizer, code_tokenizer,
         file_name,
         export_code_tokenizer=code_tokenizer,
         code_file_name=args.codebase_file,
+        use_called_functions_codebase=args.use_called_functions_codebase,
         store_text=True,
     )
     code_urls = [example.url for example in code_data.examples]
@@ -267,16 +315,32 @@ def evaluate(args, dual_model, cross_model, nl_tokenizer, code_tokenizer,
 
     for query_index, ranked_ids in enumerate(sorted_ids):
         candidates = [int(index) for index in ranked_ids]
+        if args.filter_by_repo:
+            assert repo_mask is not None
+            candidates = [
+                code_index
+                for code_index in candidates
+                if repo_mask[query_index, code_index]
+            ]
         candidate_lists.append(candidates)
-        if len(ranked_ids) < 2:
+        if len(candidates) < 2:
             continue
-        margin = scores[query_index, ranked_ids[0]] - scores[query_index, ranked_ids[1]]
+        margin = (
+            scores[query_index, candidates[0]]
+            - scores[query_index, candidates[1]]
+        )
         if margin < args.margin_threshold:
             top_candidates = candidates[:RERANK_CANDIDATES]
             uncertain.append((query_index, top_candidates))
             query_text = query_data.examples[query_index].nl
             cross_pairs.extend(
-                (query_text, code_data.examples[code_index].code)
+                build_cross_encoder_text(
+                    cross_tokenizer,
+                    query_text,
+                    code_data.examples[code_index].code,
+                    code_data.examples[code_index].summary,
+                    code_data.examples[code_index].called_functions,
+                )
                 for code_index in top_candidates
             )
 
@@ -447,6 +511,7 @@ def train(args, dual_model, cross_model, nl_tokenizer, code_tokenizer,
         dual_model,
         nl_tokenizer,
         code_tokenizer,
+        cross_tokenizer,
     )
     train_loader = DataLoader(
         train_data,

@@ -68,6 +68,12 @@ score (`dual_encoder_topk_rank`, `query_code_score`), the final rank, an
 `is_reranked` flag, and the cross-encoder score for candidates that were
 reranked. `--topk` controls how many final-ranked candidates are written.
 
+`--use_summary`, `--use_called_functions_train`,
+`--use_called_functions_codebase`, and `--filter_by_repo` are applied by both
+dual retrieval and cross-encoder mining/reranking stages. For dual code
+encoding, the order is `code sep summary sep called functions`. For cross
+encoding, the order is `query sep code sep summary sep called functions`.
+
 When multiple CUDA GPUs are available, both the frozen retrieval encoders and
 the cross-encoder use `DataParallel`.
 
