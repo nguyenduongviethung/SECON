@@ -33,6 +33,9 @@ the top-1/top-2 score gap is below `--margin_threshold` (default `0.05`), then
 fine-tunes a cross-encoder on those query/code pairs. The five dual-encoder
 top candidates are used, with the matching code added when it is not already
 among those five.
+For training, candidate retrieval uses `--train_data_file` as the code pool so
+each training query's positive code is available. Validation and test retrieve
+against `--codebase_file`.
 
 ```powershell
 python run_cross_encoder.py `
@@ -67,6 +70,12 @@ reranked. `--topk` controls how many final-ranked candidates are written.
 
 When multiple CUDA GPUs are available, both the frozen retrieval encoders and
 the cross-encoder use `DataParallel`.
+
+`--cross_encoder_batch_size` (default `8`) caps the number of query/code pairs
+sent through the cross-encoder per forward pass, independently of
+`--train_batch_size` and `--eval_batch_size`. Ranking groups are kept intact
+and gradients accumulate across chunks, which helps avoid GPU out-of-memory
+errors with long inputs.
 
 # Reference
 If you find our source useful, please consider citing our work.

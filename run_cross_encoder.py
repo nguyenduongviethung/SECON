@@ -121,6 +121,25 @@ def cross_encoder_loss(logits, group_sizes, positive_indices, args):
     return torch.stack(losses).mean()
 
 
+def grouped_pair_slices(group_sizes, max_pairs):
+    group_start = 0
+    pair_start = 0
+    while group_start < len(group_sizes):
+        group_end = group_start
+        pair_count = 0
+        while group_end < len(group_sizes):
+            next_group_size = group_sizes[group_end]
+            if pair_count and pair_count + next_group_size > max_pairs:
+                break
+            pair_count += next_group_size
+            group_end += 1
+
+        pair_end = pair_start + pair_count
+        yield group_start, group_end, pair_start, pair_end
+        group_start = group_end
+        pair_start = pair_end
+
+
 def mine_training_pairs(args, dual_model, nl_tokenizer, code_tokenizer):
     query_data, code_data, _, scores, sorted_ids, _ = dual.retrieve_candidates(
         args,
@@ -128,7 +147,7 @@ def mine_training_pairs(args, dual_model, nl_tokenizer, code_tokenizer):
         nl_tokenizer,
         args.train_data_file,
         export_code_tokenizer=code_tokenizer,
-        code_file_name=args.codebase_file,
+        code_file_name=args.train_data_file,
         use_called_functions_codebase=args.use_called_functions_train,
         store_text=True,
     )
@@ -265,7 +284,7 @@ def evaluate(args, dual_model, cross_model, nl_tokenizer, code_tokenizer,
         cross_model,
         cross_tokenizer,
         cross_pairs,
-        args.eval_batch_size,
+        min(args.eval_batch_size, args.cross_encoder_batch_size),
         args.cross_max_length,
         args.device,
     )
@@ -455,30 +474,50 @@ def train(args, dual_model, cross_model, nl_tokenizer, code_tokenizer,
     for epoch in range(args.num_train_epochs):
         cross_model.train()
         total_loss = 0.0
+        total_groups = 0
         for inputs, group_sizes, positive_indices in train_loader:
-            inputs = {key: value.to(args.device) for key, value in inputs.items()}
-            logits = cross_model(inputs)
-            loss = cross_encoder_loss(
-                logits,
+            optimizer.zero_grad()
+            batch_loss = 0.0
+            for (
+                group_start,
+                group_end,
+                pair_start,
+                pair_end,
+            ) in grouped_pair_slices(
                 group_sizes,
-                positive_indices,
-                args,
-            )
-            loss.backward()
+                args.cross_encoder_batch_size,
+            ):
+                micro_inputs = {
+                    key: value[pair_start:pair_end].to(args.device)
+                    for key, value in inputs.items()
+                }
+                logits = cross_model(micro_inputs)
+                micro_group_sizes = group_sizes[group_start:group_end]
+                micro_positive_indices = positive_indices[group_start:group_end]
+                loss = cross_encoder_loss(
+                    logits,
+                    micro_group_sizes,
+                    micro_positive_indices,
+                    args,
+                )
+                group_fraction = len(micro_group_sizes) / len(group_sizes)
+                (loss * group_fraction).backward()
+                batch_loss += loss.item() * len(micro_group_sizes)
+
             torch.nn.utils.clip_grad_norm_(
                 cross_model.parameters(),
                 args.max_grad_norm,
             )
             optimizer.step()
             scheduler.step()
-            optimizer.zero_grad()
-            total_loss += loss.item()
+            total_loss += batch_loss
+            total_groups += len(group_sizes)
 
         logger.info(
             "Epoch %d/%d loss=%.5f",
             epoch + 1,
             args.num_train_epochs,
-            total_loss / max(1, len(train_loader)),
+            total_loss / max(1, total_groups),
         )
         results = evaluate(
             args,
@@ -553,6 +592,15 @@ def build_parser():
     parser.add_argument("--hard_k", type=int, default=2)
     parser.add_argument("--train_batch_size", type=int, default=8)
     parser.add_argument("--eval_batch_size", type=int, default=16)
+    parser.add_argument(
+        "--cross_encoder_batch_size",
+        type=int,
+        default=8,
+        help=(
+            "Maximum query-code pairs per cross-encoder forward pass. "
+            "Ranking groups stay intact; gradients accumulate across chunks."
+        ),
+    )
     parser.add_argument("--num_train_epochs", type=int, default=1)
     parser.add_argument("--learning_rate", type=float, default=2e-5)
     parser.add_argument("--max_grad_norm", type=float, default=1.0)
@@ -583,6 +631,8 @@ def main():
         parser.error("--num_train_epochs must be greater than zero")
     if args.train_batch_size <= 0 or args.eval_batch_size <= 0:
         parser.error("Batch sizes must be greater than zero")
+    if args.cross_encoder_batch_size <= 0:
+        parser.error("--cross_encoder_batch_size must be greater than zero")
     if args.nl_length <= 0 or args.code_length <= 0 or args.cross_max_length <= 0:
         parser.error("Sequence lengths must be greater than zero")
     if args.margin_threshold < 0:
