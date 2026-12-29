@@ -203,9 +203,6 @@ def mine_training_pairs(
         )
         if margin >= args.margin_threshold:
             continue
-        if code_urls[candidates[0]] == query.url:
-            continue
-
         positive_index = next(
             (
                 candidate_position
@@ -255,12 +252,11 @@ def mine_training_pairs(
 
     if not examples:
         raise ValueError(
-            "No uncertain training queries with an incorrect top-1 result "
-            "were found. Check the retrieval models, codebase, and "
-            "--margin_threshold."
+            "No training queries below --margin_threshold were found. "
+            "Check the retrieval models, training data, and threshold."
         )
     logger.info(
-        "Mined %d query-code pairs from %d uncertain incorrect queries",
+        "Mined %d query-code pairs from %d uncertain queries",
         sum(len(codes) for _, codes, _ in examples),
         selected_queries,
     )
@@ -289,7 +285,34 @@ def score_pairs(model, tokenizer, pairs, batch_size, max_length, device):
 
 
 def evaluate(args, dual_model, cross_model, nl_tokenizer, code_tokenizer,
-             cross_tokenizer, file_name, export_path=None):
+             cross_tokenizer, file_name, export_path=None,
+             retrieval_cache=None):
+    cache_key = (
+        os.path.abspath(file_name),
+        os.path.abspath(args.codebase_file),
+        args.use_summary,
+        args.use_called_functions_codebase,
+        args.filter_by_repo,
+        args.nl_length,
+        args.code_length,
+    )
+    if retrieval_cache is not None and cache_key in retrieval_cache:
+        retrieval = retrieval_cache[cache_key]
+        logger.info("Using cached dual-encoder retrieval for %s", file_name)
+    else:
+        retrieval = dual.retrieve_candidates(
+            args,
+            dual_model,
+            nl_tokenizer,
+            file_name,
+            export_code_tokenizer=code_tokenizer,
+            code_file_name=args.codebase_file,
+            use_called_functions_codebase=args.use_called_functions_codebase,
+            store_text=True,
+        )
+        if retrieval_cache is not None:
+            retrieval_cache[cache_key] = retrieval
+
     (
         query_data,
         code_data,
@@ -297,16 +320,7 @@ def evaluate(args, dual_model, cross_model, nl_tokenizer, code_tokenizer,
         scores,
         sorted_ids,
         repo_mask,
-    ) = dual.retrieve_candidates(
-        args,
-        dual_model,
-        nl_tokenizer,
-        file_name,
-        export_code_tokenizer=code_tokenizer,
-        code_file_name=args.codebase_file,
-        use_called_functions_codebase=args.use_called_functions_codebase,
-        store_text=True,
-    )
+    ) = retrieval
     code_urls = [example.url for example in code_data.examples]
     candidate_lists = []
     uncertain = []
@@ -505,7 +519,7 @@ def load_checkpoint(args, model):
 
 
 def train(args, dual_model, cross_model, nl_tokenizer, code_tokenizer,
-          cross_tokenizer):
+          cross_tokenizer, retrieval_cache=None):
     train_data = mine_training_pairs(
         args,
         dual_model,
@@ -612,6 +626,7 @@ def train(args, dual_model, cross_model, nl_tokenizer, code_tokenizer,
             code_tokenizer,
             cross_tokenizer,
             args.eval_data_file,
+            retrieval_cache=retrieval_cache,
         )
         logger.info("Validation: %s", results)
         if results["eval_mrr"] > best_mrr:
@@ -766,6 +781,8 @@ def main():
         dual_model = torch.nn.DataParallel(dual_model)
         cross_model = torch.nn.DataParallel(cross_model)
 
+    retrieval_cache = {}
+
     if args.do_train:
         train(
             args,
@@ -774,6 +791,7 @@ def main():
             nl_tokenizer,
             code_tokenizer,
             cross_tokenizer,
+            retrieval_cache,
         )
 
     if args.do_eval or args.do_test:
@@ -792,6 +810,7 @@ def main():
                 args.output_dir,
                 "cross_encoder_eval_results.csv",
             ),
+            retrieval_cache=retrieval_cache,
         )
         logger.info("Validation results: %s", results)
 
@@ -808,6 +827,7 @@ def main():
                 args.output_dir,
                 "cross_encoder_test_results.csv",
             ),
+            retrieval_cache=retrieval_cache,
         )
         logger.info("Test results: %s", results)
 

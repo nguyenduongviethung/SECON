@@ -28,8 +28,8 @@ summary.
 ## Cross-encoder reranking
 
 `run_cross_encoder.py` keeps the NL and code retrieval encoders frozen. It
-mines training examples where the dual-encoder top-1 result is incorrect and
-the top-1/top-2 score gap is below `--margin_threshold` (default `0.05`), then
+mines training examples where the top-1/top-2 score gap is below
+`--margin_threshold` (default `0.05`), whether or not top-1 is correct, then
 fine-tunes a cross-encoder on those query/code pairs. The five dual-encoder
 top candidates are used, with the matching code added when it is not already
 among those five.
@@ -53,7 +53,9 @@ python run_cross_encoder.py `
 Validation and test first retrieve candidates with the frozen dual encoders,
 then rerank the top five only for queries whose top-1/top-2 score gap is below
 the configured threshold. The best reranker is selected by validation MRR and
-saved under `checkpoint-best-mrr`.
+saved under `checkpoint-best-mrr`. Dual retrieval results are cached in memory
+per dataset for the process, so validation epochs reuse the same retrieval
+scores and rankings while recomputing cross-encoder scores.
 
 Training supports `--loss_type infonce` (default) and
 `--loss_type adaptive_hard`. Both compare the positive code score with the
